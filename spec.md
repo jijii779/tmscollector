@@ -1,8 +1,9 @@
 # TMS (Traffic Monitoring System) Collector - Technical Specification
 
-**Version**: 1.0  
-**Date**: 2026-05-21  
-**Status**: Draft  
+**Version**: 2.0
+**Date**: 2026-05-22
+**Status**: Draft
+**Tech Stack**: Go (수집 백엔드), OpenSearch (저장/분석), RabbitMQ (메시지 큐), HTML/JS/CSS Phoenix 테마 (대시보드)
 **Owner**: TMS Tech Team
 
 ---
@@ -88,7 +89,7 @@ make test-coverage # Test coverage report
 
 **Test Coverage**:
 - **Unit Tests**: All core logic (decoder, normalizer, validator, detector)
-- **Integration Tests**: End-to-end pipeline (UDP → RabbitMQ → ClickHouse)
+- **Integration Tests**: End-to-end pipeline (UDP → RabbitMQ → OpenSearch)
 - **Performance Tests**: Throughput, latency benchmarks
 - **Failure Tests**: Fault injection scenarios (RabbitMQ down, network delays)
 
@@ -129,8 +130,8 @@ make test-bench # Performance benchmarks
 - Example configs provided (`configs/*.yaml.example`)
 
 **Metrics Consistency**:
-- Prometheus naming: `<namespace>_<subsystem>_<name>_<unit>`
-- Example: `netflow_flows_processed_total`, `netflow_decode_duration_seconds`
+- OpenSearch system-metrics JSON event fields: `@timestamp`, `component`, metric counters/latencies
+- Example: `flows_processed_total`, `decode_duration_ms_p95`, `queue_lag`
 
 #### IV. Performance Requirements (NON-NEGOTIABLE)
 
@@ -143,7 +144,7 @@ make test-bench # Performance benchmarks
 **Latency Targets**:
 - UDP → RabbitMQ: < 1ms
 - RabbitMQ → Processing: < 10ms (p95)
-- Processing → ClickHouse: < 100ms (p95)
+- Processing → OpenSearch: < 100ms (p95)
 - End-to-End: < 1s (p99)
 - API Response: < 100ms (p95)
 
@@ -241,7 +242,7 @@ type ProcessedMessage struct {
 - RabbitMQ consumer (prefetch: 5000)
 - GeoIP/ASN enrichment (LRU 10만 엔트리)
 - Time-window aggregation (1m/5m/1h)
-- ClickHouse bulk insert with retries
+- OpenSearch bulk indexing with retries
 
 #### 2.2.4 Analyzer Daemon
 
@@ -295,7 +296,7 @@ GET  /api/v1/top/countries            # Top N 국가
 POST /api/v1/query                    # 커스텀 쿼리
 GET  /api/v1/alerts                   # 알림 목록
 GET  /api/v1/ws                       # WebSocket
-GET  /metrics                         # Prometheus
+GET  /api/v1/system/metrics           # OpenSearch system metrics 조회
 ```
 
 **성능 요구사항**:
@@ -331,70 +332,58 @@ durable: true
 ttl: 86400000 (24시간)
 ```
 
-### 3.2 ClickHouse Schema
+### 3.2 OpenSearch Index Schema
 
-**Database Design**: 4개 주요 테이블 (참고: `tms시스템.png`)
+**Index Strategy**: 4개 주요 인덱스 패밀리 (참고: `tms시스템.png`)
 
-| 테이블 | 설명 | 비고 |
-|--------|------|------|
-| **Flow_Raw** | 원시 흐름/샘플링 데이터 저장 | NetFlow: 모든 흐름 기록, sFlow: 샘플링 비율 포함 저장 |
-| **Flow_Aggregated** | 집계 데이터 저장 | 분석 시 주요 활용되는 집계 테이블, OLAP 최적화 |
-| **Flow_Metadata** | 보조 정보 저장 | 도메인 특성 분석 및 보안 이벤트 탐지에 활용 |
-| **Alert_log** | 이상 탐지 결과 기록 | 실시간 탐지 결과 로그, 운영 계획 및 보안 아웃풋 상관관계 분석 |
+| 인덱스 패밀리 | 설명 | 보관 기간 | 비고 |
+|---------------|------|-----------|------|
+| **netflow-raw-{yyyy.MM.dd}** | 원시 흐름/샘플링 데이터 저장 | 14일 | NetFlow: 모든 흐름 기록, sFlow: 샘플링 비율 포함 저장 |
+| **netflow-agg-1m-{yyyy.MM.dd}** | 1분 단위 집계 데이터 | 90일 | 실시간 대시보드 주요 활용 |
+| **netflow-agg-5m-{yyyy.MM.dd}** | 5분 단위 집계 데이터 | 90일 | 트렌드 분석용 |
+| **netflow-agg-1h-{yyyy.MM.dd}** | 1시간 단위 집계 데이터 | 90일 | 장기 트렌드/용량 계획 |
+| **netflow-alerts-{yyyy.MM.dd}** | 이상 탐지 결과 기록 | 365일 | 실시간 탐지 결과 로그, 보안 이벤트 |
+| **netflow-system-metrics-{yyyy.MM.dd}** | 수집 데몬 운영 지표 | 30일 | Prometheus 대체, 각 데몬 상태 지표 |
 
-#### flows_raw Table
-```sql
-CREATE TABLE flows_raw (
-    timestamp DateTime64(3),
-    exporter_ip IPv4,
-    src_ip IPv6,
-    dst_ip IPv6,
-    src_port UInt16,
-    dst_port UInt16,
-    protocol UInt8,
-    bytes UInt64,
-    packets UInt64,
-    tcp_flags UInt8,
-    sampling_rate UInt32,
-    interface_in UInt32,
-    interface_out UInt32
-) ENGINE = MergeTree()
-PARTITION BY toYYYYMMDD(timestamp)
-ORDER BY (timestamp, src_ip, dst_ip)
-TTL timestamp + INTERVAL 7 DAY;
+#### netflow-raw Index Mapping (핵심 필드)
+```json
+{
+  "mappings": {
+    "properties": {
+      "@timestamp":     { "type": "date" },
+      "exporter_ip":    { "type": "ip" },
+      "src_ip":         { "type": "ip" },
+      "dst_ip":         { "type": "ip" },
+      "src_port":       { "type": "integer" },
+      "dst_port":       { "type": "integer" },
+      "protocol":       { "type": "byte" },
+      "bytes":          { "type": "long" },
+      "packets":        { "type": "long" },
+      "tcp_flags":      { "type": "byte" },
+      "sampling_rate":  { "type": "integer" },
+      "flow_id":        { "type": "keyword" },
+      "segment_id":     { "type": "keyword" },
+      "country":        { "type": "keyword" },
+      "asn":            { "type": "integer" }
+    }
+  }
+}
 ```
 
-#### flows_aggregated_1m Table
-```sql
-CREATE TABLE flows_aggregated_1m (
-    timestamp DateTime,
-    src_ip IPv6,
-    dst_ip IPv6,
-    protocol UInt8,
-    total_bytes UInt64,
-    total_packets UInt64,
-    flow_count UInt32,
-    first_seen DateTime,
-    last_seen DateTime
-) ENGINE = SummingMergeTree()
-PARTITION BY toYYYYMM(timestamp)
-ORDER BY (timestamp, src_ip, dst_ip, protocol)
-TTL timestamp + INTERVAL 90 DAY;
-```
+#### ISM 정책 요약
+- `netflow-raw-*`: 14일 후 삭제
+- `netflow-alerts-*`: 365일 후 삭제
+- `netflow-agg-*`: 90일 후 삭제
+- `netflow-system-metrics-*`: 30일 후 삭제
 
-#### ip_metadata Table
-```sql
-CREATE TABLE ip_metadata (
-    ip IPv6,
-    country FixedString(2),
-    city String,
-    asn UInt32,
-    as_org String,
-    latitude Float32,
-    longitude Float32,
-    updated_at DateTime DEFAULT now()
-) ENGINE = ReplacingMergeTree(updated_at)
-ORDER BY ip;
+#### 인덱스 네이밍 표준
+```
+netflow-{type}-{window}-{yyyy.MM.dd}
+예시:
+  netflow-raw-2026.05.22
+  netflow-agg-1m-2026.05.22
+  netflow-alerts-2026.05.22
+  netflow-system-metrics-2026.05.22
 ```
 
 ---
@@ -407,9 +396,9 @@ ORDER BY ip;
 |----------|-----------|---------|-----------|
 | Language | Go | 1.22+ | 고성능, 동시성, 네트워크 최적화 |
 | Message Queue | RabbitMQ | 3.12+ | 이벤트 기반, 백프레셔 처리 |
-| Database | ClickHouse | 23.x+ | 시계열 최적화, 집계 성능 |
-| Monitoring | Prometheus | 2.x+ | 표준 메트릭 |
-| Visualization | Grafana | 10.x+ | 대시보드 |
+| Database | OpenSearch | 2.x+ | 분산 검색/집계, 인덱스 관리, ISM 정책 |
+| Monitoring | OpenSearch (system-metrics index) | 2.x+ | 운영 지표 자체 저장, Prometheus 불필요 |
+| Visualization | Custom Web Dashboard | HTML/JS/CSS | Phoenix 테마, Apache ECharts |
 | Orchestration | Kubernetes | 1.28+ | 프로덕션 배포 |
 
 ### 4.2 Go Libraries
@@ -423,7 +412,7 @@ github.com/google/gopacket                // 패킷 파싱
 github.com/rabbitmq/amqp091-go           // AMQP 클라이언트
 
 // Database
-github.com/ClickHouse/clickhouse-go/v2   // ClickHouse 드라이버
+github.com/opensearch-project/opensearch-go/v4  // OpenSearch 클라이언트
 
 // Cache
 github.com/hashicorp/golang-lru/v2       // LRU 캐시
@@ -436,7 +425,7 @@ github.com/gin-gonic/gin                 // HTTP 프레임워크
 github.com/gorilla/websocket             // WebSocket
 
 // Metrics
-github.com/prometheus/client_golang      // Prometheus
+// 메트릭은 OpenSearch system-metrics 인덱스에 JSON 이벤트로 적재 (Prometheus 불필요)
 
 // Config
 github.com/spf13/viper                   // 설정 관리
@@ -469,8 +458,8 @@ github.com/stretchr/testify              // 테스트 유틸
 |------|--------|-----------|
 | UDP → RabbitMQ | < 1ms | - |
 | RabbitMQ → Process | < 10ms | p95 |
-| Process → ClickHouse | < 100ms | p95 |
-| ClickHouse Query | < 100ms | p95 |
+| Process → OpenSearch | < 100ms | p95 |
+| OpenSearch Query | < 100ms | p95 |
 | End-to-End | < 1s | p99 |
 | Detection → Alert | < 5s | - |
 
@@ -522,10 +511,10 @@ github.com/stretchr/testify              // 테스트 유틸
 
 ### 6.2 Data Scaling
 
-- **Partitioning**: ClickHouse 일별 파티션
-- **TTL**: Raw data 7일, Aggregated 90일
-- **Compression**: ZSTD level 3
-- **Replication**: 3 replicas (optional)
+- **Partitioning**: OpenSearch 일별 인덱스 롤오버
+- **TTL**: Raw data 14일 (ISM 정책), Aggregated 90일, Alerts 365일
+- **Compression**: OpenSearch best_compression (zstd)
+- **Replication**: 1 replica (dev), 2 replicas (prod)
 
 ---
 
@@ -543,10 +532,11 @@ github.com/stretchr/testify              // 테스트 유틸
 - Least privilege principle
 - TLS 1.3 (optional)
 
-#### ClickHouse Authentication
-- Writer account: INSERT only
-- Reader account: SELECT only
-- TLS 1.3 (optional)
+#### OpenSearch Authentication
+- Writer role: indices:data/write/* only
+- Reader role: indices:data/read/* only
+- Internal users + API key support
+- TLS 1.3 + mTLS (optional)
 
 ### 7.2 Data Security
 
@@ -564,54 +554,90 @@ github.com/stretchr/testify              // 테스트 유틸
 
 ## 8. Monitoring & Observability
 
-### 8.1 Prometheus Metrics
+### 8.1 OpenSearch System Metrics
 
-#### Receiver Metrics
-```
-netflow_packets_received_total{protocol}
-netflow_packets_dropped_total{protocol}
-netflow_rabbitmq_publish_total
-netflow_publish_duration_seconds
+운영 지표는 `netflow-system-metrics-{yyyy.MM.dd}` 인덱스에 JSON 이벤트로 적재하며, Prometheus/Grafana는 사용하지 않는다.
+
+#### Receiver Metrics (JSON event fields)
+```json
+{
+  "@timestamp": "...",
+  "component": "receiver",
+  "flows_received_total": 1234567,
+  "packets_dropped_total": 0,
+  "rabbitmq_publish_total": 1234567,
+  "publish_duration_ms_p99": 0.8
+}
 ```
 
 #### Processor Metrics
-```
-netflow_flows_processed_total{protocol}
-netflow_flows_deduplicated_total
-netflow_decode_duration_seconds{protocol}
-netflow_dedup_cache_size
+```json
+{
+  "@timestamp": "...",
+  "component": "processor",
+  "flows_processed_total": 1234567,
+  "flows_deduplicated_total": 123,
+  "decode_errors_total": 0,
+  "decode_duration_ms_p95": 8.5
+}
 ```
 
 #### Exporter Metrics
-```
-netflow_db_inserts_total
-netflow_db_errors_total
-netflow_enrichment_cache_hits_total
-netflow_db_insert_duration_seconds
+```json
+{
+  "@timestamp": "...",
+  "component": "exporter",
+  "db_inserts_total": 12345,
+  "db_errors_total": 0,
+  "queue_lag": 230,
+  "pipeline_latency_ms": 45
+}
 ```
 
 #### Analyzer Metrics
-```
-netflow_alerts_generated_total{type}
-netflow_alerts_sent_total{type}
-netflow_detection_duration_seconds{type}
-```
-
-#### API Metrics
-```
-netflow_http_requests_total{method,path}
-netflow_http_request_duration_seconds{method,path}
-netflow_websocket_connections
+```json
+{
+  "@timestamp": "...",
+  "component": "analyzer",
+  "alerts_generated_total": 5,
+  "detection_duration_ms_p95": 120
+}
 ```
 
-### 8.2 Grafana Dashboards
+#### API Server Metrics
+```json
+{
+  "@timestamp": "...",
+  "component": "api",
+  "http_requests_total": 8900,
+  "http_errors_total": 2,
+  "websocket_connections": 12
+}
+```
 
-- System Overview
-- Flow Statistics
-- Alert Dashboard
-- Performance Dashboard
-- RabbitMQ Dashboard
-- ClickHouse Dashboard
+### 8.2 Custom Web Dashboard (Phoenix 테마)
+
+Phoenix 테마 기반 HTML/JS/CSS 커스텀 웹 대시보드. Apache ECharts로 차트 렌더링.
+
+**위치**: `web/` 디렉토리, Go API 서버가 정적 파일 서빙
+
+**주요 위젯**:
+- System Traffic: 1분 단위 Packet/Byte 선형 차트 (ECharts Line)
+- Protocol Top N: TCP/UDP/HTTP 등 점유율 파이 차트 (ECharts Pie)
+- Source/Destination IP Top N: 상위 송신/수신 IP 차트
+- IP/Port 상세 테이블: 정렬·페이지네이션
+- Location Top N: IP 대역(부서/건물) 별 트래픽 점유율
+- Top 5 Conversation: Src↔Dst IP Sankey 다이어그램 (ECharts Sankey)
+- Alert Dashboard: 실시간 탐지 경보 목록
+
+**레이아웃**: 3단 반응형 그리드 CSS
+- 상단: 필터 바 (수집 구간 선택, 기간 설정, 실시간 모니터링 토글)
+- 중단: Traffic + Protocol + Conversation
+- 하단: IP Table + Location
+
+**설정 팝업**: 구간 설정(Segment) / Location 설정 (CIDR/Range IP 대역)
+
+**실시간 갱신**: WebSocket 연결
 
 ### 8.3 Logging
 
@@ -638,28 +664,31 @@ services:
   rabbitmq:
     image: rabbitmq:3.12-management
     replicas: 1
-  
-  clickhouse:
-    image: clickhouse/clickhouse-server:23.8
-    replicas: 1
-  
+
+  opensearch:
+    image: opensearch/opensearch:2.19.2
+    environment:
+      - discovery.type=single-node
+      - OPENSEARCH_INITIAL_ADMIN_PASSWORD=${OPENSEARCH_ADMIN_PASSWORD}
+    ports: [9200, 9600]
+
   receiver:
     image: netflow-receiver:latest
     replicas: 1
     ports: [2055, 2056, 6343]
-  
+
   processor:
     image: netflow-processor:latest
     replicas: 3
-  
+
   exporter:
     image: netflow-exporter:latest
     replicas: 1
-  
+
   analyzer:
     image: netflow-analyzer:latest
     replicas: 1
-  
+
   api:
     image: netflow-api:latest
     replicas: 1
@@ -669,7 +698,7 @@ services:
 ### 9.2 Production (Kubernetes)
 
 #### Deployment Strategy
-- **StatefulSet**: RabbitMQ, ClickHouse
+- **StatefulSet**: RabbitMQ, OpenSearch
 - **Deployment**: All daemons (stateless)
 - **Service**: ClusterIP for internal, LoadBalancer for API
 - **Ingress**: HTTPS for API
@@ -705,7 +734,7 @@ services:
 
 ### 10.4 Failure Tests
 - RabbitMQ down
-- ClickHouse down
+- OpenSearch down
 - Network latency
 - Memory pressure
 
@@ -714,17 +743,17 @@ services:
 ## 11. Operational Requirements
 
 ### 11.1 Monitoring
-- Prometheus + Grafana
-- 모든 컴포넌트 메트릭 노출
-- 알림 규칙 설정
+- Custom Web Dashboard (Phoenix 테마 + Apache ECharts)
+- 모든 컴포넌트 지표 OpenSearch system-metrics 인덱스에 JSON 이벤트로 적재
+- OpenSearch 알림 설정 (Alerting Plugin)
 
 ### 11.2 Logging
 - Structured JSON logs
 - Log level: INFO (prod), DEBUG (dev)
-- Log aggregation: ELK/Loki
+- Log aggregation: OpenSearch (직접 적재 가능)
 
 ### 11.3 Backup
-- ClickHouse: 일일 스냅샷 → S3
+- OpenSearch: 일일 Snapshot → S3/NFS (Snapshot Repository)
 - RabbitMQ: 설정 파일 백업
 - Config: Git 버전 관리
 
@@ -768,7 +797,7 @@ services:
 |------|--------|-------------|------------|
 | UDP packet drop | High | Medium | 버퍼 증가, 수평 확장 |
 | RabbitMQ failure | High | Low | 클러스터 모드, 모니터링 |
-| ClickHouse perf | Medium | Medium | 파티셔닝, TTL |
+| OpenSearch perf | Medium | Medium | 집계 인덱스 우선 조회, ISM 튜닝 |
 | GeoIP stale | Low | High | 자동 업데이트 |
 | False positives | Medium | Medium | 임계값 튜닝 |
 
@@ -808,7 +837,7 @@ services:
 #### 14.1.2 Collector Distribution Strategy
 - **여러 Collector 분산 배치**: 지리적/논리적 분산
 - **목적**: 단일 Collector 병목 방지, UDP 패킷 드롭 최소화
-- **구현**: 
+- **구현**:
   - 라우터별 Collector 할당
   - L4 Load Balancer (ECMP) 활용
   - 데이터센터별 독립 Collector
@@ -832,52 +861,52 @@ services:
 ### 14.2 Database Storage Optimization
 
 #### 14.2.1 Partitioning Strategy
-- **timestamp 기준 파티셔닝**: 테이블 분할로 쿼리 성능 향상
+- **timestamp 기준 인덱스 롤오버**: 일별 인덱스 분리로 쿼리 성능 향상
 - **구현**:
-  - `flows_raw`: 일별 파티션 (`toYYYYMMDD(timestamp)`)
-  - `flows_aggregated_*`: 월별 파티션 (`toYYYYMM(timestamp)`)
+  - `netflow-raw-*`: 일별 인덱스 (`netflow-raw-2026.05.22`)
+  - `netflow-agg-*`: 윈도우별 일별 인덱스 (`netflow-agg-1m-2026.05.22`)
 - **효과**:
-  - 오래된 파티션 DROP으로 빠른 TTL 삭제
-  - 날짜 범위 쿼리 시 partition pruning
+  - 오래된 인덱스 삭제로 빠른 ISM 정리
+  - 날짜 범위 쿼리 시 인덱스 범위 축소
   - 백업/복구 단위 최적화
 
 #### 14.2.2 Index Design
-- **복합 인덱스**: `(timestamp, src_ip, dst_ip)`
-- **추가 인덱스**: IP, Port, Protocol 등 자주 조회되는 컬럼
-- **Bloom Filter Index**: 고 Cardinality 컬럼 (IP 주소)
-- **효과**: WHERE 절 필터링 속도 향상
+- **핵심 매핑**: `@timestamp`, `src_ip`, `dst_ip`, `protocol`, `segment_id` 중심 설계
+- **집계/필터 필드**: `keyword` + `doc_values`로 Top N/집계 성능 확보
+- **IP/Port 조회 최적화**: `ip`, `integer`, `byte` 타입 매핑으로 조건 검색 가속
+- **효과**: 필터/집계 쿼리 속도 향상
 
 #### 14.2.3 Compression and Archiving
-- **오래된 Raw 데이터 압축**: ClickHouse 자동 압축 (ZSTD, 30:1 비율)
-- **압축 전략**:
-  - 최근 3일: 압축 없음 (빠른 쓰기)
-  - 3-7일: 자동 압축
-  - 7일+: TTL 삭제
+- **오래된 Raw 데이터 압축**: OpenSearch best_compression
+- **보관 전략**:
+  - `netflow-raw-*`: 14일 후 ISM 삭제
+  - `netflow-agg-*`: 90일 보관
+  - `netflow-alerts-*`: 365일 보관
 - **아카이빙** (optional):
-  - 집계 데이터는 90일 보관
-  - S3/Object Storage로 장기 아카이빙 가능
+  - Snapshot Repository로 S3/NFS 장기 보관
+  - 복구 시 일자별 인덱스 단위 restore 가능
 
 ### 14.3 Analysis Phase Optimization
 
 #### 14.3.1 Query Optimization
-- **집계 쿼리 최적화**: 
-  - Raw 테이블 대신 집계 테이블 우선 사용
-  - `flows_aggregated_1m` → 실시간 대시보드
-  - `flows_aggregated_1h` → 트렌드 분석
-- **인덱스 활용**: 
-  - ORDER BY 절에 맞춰 쿼리 작성
-  - PREWHERE 절 자동 적용
-- **Materialized View** (Phase 3+):
-  - 자주 사용되는 집계 쿼리 사전 계산
-  - Top N Talkers, 국가별 트래픽 등
+- **집계 쿼리 최적화**:
+  - Raw 인덱스 대신 집계 인덱스 우선 사용
+  - `netflow-agg-1m-*` → 실시간 대시보드
+  - `netflow-agg-1h-*` → 트렌드 분석
+- **인덱스 활용**:
+  - 시간 범위를 반드시 지정해 대상 인덱스 축소
+  - `keyword`/`doc_values` 필드 기반 집계 쿼리 우선 사용
+- **Aggregation Query 최적화** (Phase 3+):
+  - 자주 사용하는 terms/date_histogram 집계 캐싱
+  - Top N Talkers, 국가별 트래픽 등 미리 계산
 
 #### 14.3.2 ETL Scheduling
-- **Raw → Aggregated 변환**: 비동기 ETL 파이프라인
+- **Raw → Aggregated 변환**: 비동기 집계 파이프라인
 - **스케줄**:
   - 1분 집계: 실시간 (Database Exporter 내장)
   - 5분/1시간 집계: 백그라운드 (1분마다 실행)
-- **구현**: 
-  - ClickHouse Materialized View (자동)
+- **구현**:
+  - OpenSearch aggregation pipeline / transform job
   - 또는 별도 ETL 데몬 (Phase 3+)
 
 #### 14.3.3 Alert Priority Management
@@ -895,7 +924,7 @@ services:
   - Analyzer → alerts queue (publish)
   - API Server → alerts queue (consume)
   - Webhook/Slack 호출 (비동기)
-- **효과**: 
+- **효과**:
   - Analyzer 블로킹 방지
   - 외부 API 장애가 분석 파이프라인에 영향 없음
   - 재시도 로직 구현 용이
@@ -905,7 +934,7 @@ services:
 #### 14.4.1 CPU Optimization
 - **쿼리 최적화**: 집계 인덱스 활용, 불필요한 전체 테이블 스캔 방지
 - **병렬 처리**: Worker pool 패턴 (Processor 10 goroutines)
-- **CPU 바운드 작업**: 
+- **CPU 바운드 작업**:
   - 프로토콜 디코딩
   - 암호화 (TLS, optional)
   - 압축/압축 해제
@@ -931,13 +960,13 @@ services:
 - **Resource Usage**: CPU, Memory, Disk I/O, Network
 - **Error Rate**: 패킷 드롭률, 디코딩 에러율
 
-#### 14.5.2 Prometheus Metrics
-- 각 컴포넌트별 메트릭 노출 (`:909x/metrics`)
-- Grafana 대시보드로 실시간 모니터링
+#### 14.5.2 OpenSearch System Metrics
+- 각 컴포넌트별 메트릭을 `netflow-system-metrics-*`에 JSON 이벤트로 적재
+- Phoenix 테마 기반 커스텀 웹 대시보드로 실시간 모니터링
 - Alert Rules:
   - UDP packet drop > 0.5%
   - RabbitMQ queue depth > 100k
-  - ClickHouse query latency > 500ms
+  - OpenSearch query latency > 500ms
   - CPU usage > 80%
 
 ---
@@ -979,11 +1008,12 @@ services:
 ### Libraries
 - CloudFlare GoFlow: https://github.com/cloudflare/goflow
 - RabbitMQ Go Client: https://github.com/rabbitmq/amqp091-go
-- ClickHouse Go Driver: https://github.com/ClickHouse/clickhouse-go
+- OpenSearch Go Client: https://github.com/opensearch-project/opensearch-go
 
 ---
 
 **Document History**:
+- 2026-05-22: v2.0 Confirmed tech stack update (OpenSearch, custom dashboard, OpenSearch system-metrics)
 - 2026-05-21: v1.0 Initial specification based on PRD/TRD/plan.md
 - 2026-05-21: v1.1 Updated based on architecture diagrams (tms시스템.png, tms시스템2.png)
   - Added detailed component architecture diagram
