@@ -1,0 +1,30 @@
+# Windows Zone.Identifier (WSL 환경에서 생성되는 메타데이터)
+*:Zone.Identifier
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+*.iml
+
+# Go
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+bin/
+vendor/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.venv/
+venv/
+
+# 환경 변수 (필요 시 .env.example 로 관리)
+# infra/opensearch/.env 는 예외적으로 포함 (로컬 개발 전용 비밀번호)
