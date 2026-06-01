@@ -115,3 +115,4 @@
 - OpenSearch 공식: https://opensearch.org/docs/latest/
 - ISM 정책: https://opensearch.org/docs/latest/im-plugin/ism/
 - 운영 FAQ: https://opensearch.org/docs/latest/faq/
+- Windows 11 설치/설정 가이드: ./opensearch-windows11-install-setup-guide.md
